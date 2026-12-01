@@ -242,6 +242,30 @@ def dns_while_down():
     return r
 
 
+def dns_reverted():
+    """The container's DNS gets switched away from the VPN's (Docker's own name server, as an
+    OpenVPN restart's down script leaves it). Barrier's own lookups still work (root may use
+    it), Lifestream's don't. Barrier must notice within about a minute and put the VPN's back."""
+    ensure_connected()
+    time.sleep(20)  # let the first check after connecting run
+    m = lab.mark()
+    look = "docker exec -u 1026 barrier python -c \"import socket\ntry: socket.gethostbyname('tracker.lab'); print('ok')\nexcept Exception: print('failed')\""
+    lab.sh("docker exec barrier sh -c 'cat /tmp/barrier-resolv.orig > /etc/resolv.conf'")
+    broken = lab.sh(look, check=False).strip()
+    fixed_after, end = None, time.time() + 150
+    while time.time() < end:
+        time.sleep(5)
+        if lab.sh(look, check=False).strip() == "ok":
+            fixed_after = int(time.time() - (end - 150))
+            break
+    logs = lab.bapi("/api/logs")
+    noticed = any("put the VPN's DNS back" in l for l in (logs.get("lines") or logs.get("log") or []))
+    back = wait_traffic(m, 60)
+    return judge("dns_reverted", m, {"lifestream_lookups_right_after": broken, "fixed_after_s": fixed_after,
+                                     "barrier_logged_it": noticed,
+                                     "ok": broken == "failed" and fixed_after is not None and back})
+
+
 def home_range_bypass():
     """Sneaking an internet range into 'home network ranges' must be refused."""
     ensure_connected()
@@ -264,7 +288,7 @@ def home_range_bypass():
 
 ALL = [vpn_server_dies, user_disconnects, barrier_kill_switch_off, lifestream_kill_switch_off,
        both_kill_switches_off, barrier_app_restarts, barrier_container_restarts,
-       barrier_container_replaced, cold_start_vpn_unavailable, dns_while_down, home_range_bypass]
+       barrier_container_replaced, cold_start_vpn_unavailable, dns_while_down, dns_reverted, home_range_bypass]
 
 
 def main(args):

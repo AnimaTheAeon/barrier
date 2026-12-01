@@ -469,6 +469,46 @@ def unit_no_internet_restart_rule():
 
 
 @test
+def unit_vpn_dns_put_back():
+    """While connected, the container's DNS must be the VPN's (Lifestream may only look names up
+    through the tunnel). If something put another server back, Barrier writes the VPN's back."""
+    sys.path.insert(0, APP_DIR)
+    import importlib
+    os.environ.setdefault("CONFIG_DIR", CFG)
+    app = importlib.import_module("app")
+    d = tempfile.mkdtemp(dir=TMP)
+    resolv, vpn = os.path.join(d, "resolv.conf"), os.path.join(d, "vpn")
+    app.RESOLV_CONF, app.VPN_RESOLV = resolv, vpn
+    check(not app.restore_vpn_dns(), "no VPN DNS known yet: leave it alone")
+    open(vpn, "w").write("nameserver 10.8.0.1\n")
+    open(resolv, "w").write("nameserver 127.0.0.11\noptions ndots:0\n")
+    ino = os.stat(resolv).st_ino
+    check(app.restore_vpn_dns(), "Docker's name server was back: should fix it")
+    check(open(resolv).read() == "nameserver 10.8.0.1\n", "now the VPN's: %r" % open(resolv).read())
+    check(os.stat(resolv).st_ino == ino, "written in place (Lifestream's container shares the file)")
+    check(not app.restore_vpn_dns(), "already right: nothing to do")
+    open(vpn, "w").write("")
+    open(resolv, "w").write("nameserver 192.168.1.1\n")
+    check(not app.restore_vpn_dns(), "empty VPN list: leave it alone")
+
+
+@test
+def unit_lookup_as_regular_user():
+    """The Lifestream-style lookup check runs in a child process and reports failure (the
+    test names can't be resolved), without hanging."""
+    sys.path.insert(0, APP_DIR)
+    import importlib
+    os.environ.setdefault("CONFIG_DIR", CFG)
+    app = importlib.import_module("app")
+    app.DNS_CHECK_NAMES = ["nothing.invalid"]
+    t0 = time.time()
+    check(app.names_resolve_as_user() is False, "unresolvable names: False")
+    check(time.time() - t0 < 25, "should give up within the timeout")
+    app.DNS_CHECK_NAMES = ["localhost"]
+    check(app.names_resolve_as_user() is True, "localhost resolves: True")
+
+
+@test
 def unit_lifestream_rejoin_spec():
     sys.path.insert(0, APP_DIR)
     import rejoin

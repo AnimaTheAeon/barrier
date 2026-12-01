@@ -49,6 +49,12 @@ IP_CHECK_URL = os.environ.get("IP_CHECK_URL", "https://api.ipify.org")
 # Connected but nothing gets through for this long (seconds): restart the tunnel. 0 turns it off.
 NO_INTERNET_RECONNECT = int(os.environ.get("NO_INTERNET_RECONNECT", "180"))
 DNS_CHECK_NAMES = os.environ.get("DNS_CHECK_NAMES", "one.one.one.one dns.google api.ipify.org").split()
+# How often (seconds) to check name lookups the way Lifestream makes them (as a regular user).
+USER_DNS_EVERY = int(os.environ.get("USER_DNS_EVERY", "60"))
+# The user the check runs as: not root, like Lifestream (the kill switch treats root differently).
+CHECK_UID = int(os.environ.get("CHECK_UID", "65534"))
+RESOLV_CONF = os.environ.get("RESOLV_CONF", "/etc/resolv.conf")
+VPN_RESOLV = "/tmp/barrier-resolv.vpn"
 PORT = int(os.environ.get("PORT", "8085"))
 DNS_FALLBACK = os.environ.get("DNS_FALLBACK", "1.1.1.1")
 RUNTIME_CFG = os.environ.get("RUNTIME_CFG", "/tmp/barrier-runtime.ovpn")
@@ -441,6 +447,58 @@ FW = Firewall()
 LOG_RE_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ")
 
 
+def nameservers(text):
+    return re.findall(r"^\s*nameserver\s+(\S+)", text or "", re.M)
+
+
+def restore_vpn_dns():
+    """While connected, the container must use the VPN's DNS servers: Lifestream may only
+    look names up through the tunnel. If something put another server back (an OpenVPN
+    restart running the down script, say), write the VPN's back. True if it changed it."""
+    try:
+        with open(VPN_RESOLV) as f:
+            want = f.read()
+    except OSError:
+        return False
+    if not nameservers(want):
+        return False
+    try:
+        with open(RESOLV_CONF) as f:
+            have = f.read()
+    except OSError:
+        have = ""
+    if nameservers(have) == nameservers(want):
+        return False
+    with open(RESOLV_CONF, "w") as f:  # in place: Lifestream's container shares this file
+        f.write(want)
+    return True
+
+
+_USER_CHECK = (
+    "import socket,sys\n"
+    "for n in sys.argv[1:]:\n"
+    "    try:\n"
+    "        socket.getaddrinfo(n, 443, proto=socket.IPPROTO_TCP); sys.exit(0)\n"
+    "    except OSError: pass\n"
+    "sys.exit(1)\n"
+)
+
+
+def names_resolve_as_user():
+    """Name lookups as a regular user, the way Lifestream makes them. Barrier itself runs as
+    root, which the kill switch lets reach other name servers, so its own lookups can work
+    while Lifestream's are blocked."""
+    kw = {}
+    if os.geteuid() == 0:
+        kw = {"user": CHECK_UID, "group": CHECK_UID, "extra_groups": []}
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _USER_CHECK] + DNS_CHECK_NAMES,
+                           capture_output=True, timeout=20, **kw)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+
+
 def names_resolve():
     for name in DNS_CHECK_NAMES:
         try:
@@ -474,6 +532,9 @@ class Vpn:
         self.ip_checked = 0.0
         self.ip_busy = False
         self.no_net_since = None  # when the internet check first failed while connected
+        self.user_dns_fail_since = None  # when lookups as a regular user (Lifestream) first failed
+        self.user_dns_checked = 0.0
+        self.user_dns_busy = False
 
     # ---- logging -----------------------------------------------------
     def _log(self, text):
@@ -558,6 +619,8 @@ class Vpn:
                     self.retry = 0
                     self.ip, self.ip_checked = None, time.time() - 117  # look up the new IP in ~3s
                     self.no_net_since = None
+                    self.user_dns_fail_since = None
+                    self.user_dns_checked = time.time() - USER_DNS_EVERY + 15  # first check in ~15s
                 elif "AUTH_FAILED" in line:
                     self.state = "auth_failed"
                     self.message = "ExpressVPN rejected the username/password. Re-enter them from the Manual Config page."
@@ -633,6 +696,14 @@ class Vpn:
             with self.lock:
                 if self.desired and self.proc is None and time.time() >= self.next_try:
                     self._launch()
+                if self.state == "connected" and USER_DNS_EVERY > 0 and not self.user_dns_busy \
+                        and time.time() - self.user_dns_checked >= USER_DNS_EVERY:
+                    self.check_user_dns()
+                if needs_restart(self.state, self.connected_at, self.user_dns_fail_since, time.time(), NO_INTERNET_RECONNECT):
+                    self._log("Lifestream couldn't look up names through the VPN for %d minutes; reconnecting"
+                              % max(1, int((time.time() - self.user_dns_fail_since) // 60)))
+                    self.user_dns_fail_since = None
+                    self._restart_locked()
                 if needs_restart(self.state, self.connected_at, self.no_net_since, time.time(), NO_INTERNET_RECONNECT):
                     mins = max(1, int((time.time() - self.no_net_since) // 60))
                     self._log("Connected, but no internet through the VPN for %d minute%s; reconnecting"
@@ -643,6 +714,35 @@ class Vpn:
             if (self.state == "connected" or self.state == "disconnected") and not self.ip_busy \
                     and time.time() - self.ip_checked > 120:
                 self.refresh_ip()
+
+    def check_user_dns(self):
+        """Every minute while connected: keep the VPN's DNS in place, then check that a
+        regular user (like Lifestream) can look names up. Called with the lock held."""
+        self.user_dns_busy = True
+        self.user_dns_checked = time.time()
+
+        def work():
+            try:
+                try:
+                    if restore_vpn_dns():
+                        self._log("The DNS setting had changed; put the VPN's DNS back so Lifestream can look names up")
+                except OSError as e:
+                    self._log("Couldn't check the DNS setting: %s" % e)
+                ok = names_resolve_as_user()
+                with self.lock:
+                    if self.state != "connected":
+                        self.user_dns_fail_since = None
+                    elif ok:
+                        if self.user_dns_fail_since is not None:
+                            self._log("Lifestream can look names up through the VPN again")
+                        self.user_dns_fail_since = None
+                    elif self.user_dns_fail_since is None:
+                        self.user_dns_fail_since = time.time()
+                        self._log("Lifestream can't look names up through the VPN; reconnecting if it lasts")
+            finally:
+                self.user_dns_busy = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     def refresh_ip(self):
         if self.ip_busy:

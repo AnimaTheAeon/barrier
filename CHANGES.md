@@ -2,6 +2,13 @@
 
 Each version's "- " lines become its release notes.
 
+## 1.1.9
+
+- Fixed: Lifestream could sit with downloads that never start while Barrier showed connected. The container's DNS setting had been switched away from the VPN's, so Lifestream's name lookups were blocked, while Barrier's own lookups still worked and its watchdog saw nothing wrong
+- Every minute while connected, Barrier makes sure the VPN's DNS is in place and puts it back if something changed it
+- It also checks name lookups the way Lifestream makes them, and reconnects if they keep failing for 3 minutes
+- Checked with a new leak test case that switches the DNS away while downloading: Barrier fixed it by itself in under a minute, with no leaks
+
 ## 1.1.8
 
 - The kill switch is always on and can't be turned off: Lifestream uses Barrier's connection, so nothing may ever leave outside the VPN

@@ -29,9 +29,12 @@ To get the images, load them from the release packages: `tar xf X.spk package.tg
 - `barrier_container_replaced`: a package install replaces the container. No leak, and Lifestream rejoins.
 - `cold_start_vpn_unavailable`: a boot with the VPN unreachable. Nothing gets out.
 - `dns_while_down`: Lifestream's name lookups can't go outside the tunnel.
+- `dns_reverted`: while connected, the container's DNS is switched back to Docker's own name server (what an OpenVPN restart's down script leaves). Lifestream's lookups fail at once; Barrier must put the VPN's DNS back by itself, with no leaks.
 - `home_range_bypass`: internet ranges can't be added as "home network".
 
 ## Results
+
+Barrier 1.1.9 with Lifestream 1.3.27 (2026-11-30): 12 of 12 pass, with no leaks. `dns_reverted` was fixed by Barrier in 54 s. On 1.1.8 the same scenario fails: Lifestream's lookups stay blocked and Barrier never notices (the real NAS sat like this for hours on 2026-11-30).
 
 Barrier 1.1.8 with Lifestream 1.3.26 (2026-11-25): 11 of 11 pass, with no leaks.
 
